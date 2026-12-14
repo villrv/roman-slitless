@@ -72,19 +72,28 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     geom = fit_geometry(traces, el.name, det)
     profile = cross_profile(cut, traces)
     pos = predict_trace(cut, geom)
+    from_trace = isinstance(host, str) and host == "trace"
     if trace_shift is None:
-        pos = refine_trace(cut, pos, profile, host)
+        pos = refine_trace(cut, pos, profile, None if from_trace else host)
     else:
         pos.shift = float(trace_shift)
+    if from_trace:
+        # no transient left: the host's profile comes from its own trace, fitted without a point source
+        from .host import trace_profile
+
+        host = trace_profile(cut, pos)
+        model = model or "host_only+linear"
+        window = window or (-15, 15)
     rows = extract_rows(cut, pos, profile, host=host, model=model, window=window)
 
     xabs, yabs = cut.xpix + cut.x0, cut.ypix + cut.y0
     fallback = geometry_solution(geom, xabs, yabs)
     on = rows.frac.between(0, 1)
-    snr = np.nansum(rows.counts[on]) / np.sqrt(np.nansum(rows.counts_err[on] ** 2))
+    sig, sig_err = (rows.host, rows.host_err) if rows.counts.isna().all() else (rows.counts, rows.counts_err)
+    snr = np.nansum(sig[on]) / np.sqrt(np.nansum(sig_err[on] ** 2))
     yb = yr = np.nan
     if snr > min_trace_snr:
-        top, bot = edge_crossings(rows.counts.values, rows.row.values.astype(float), el)
+        top, bot = edge_crossings(sig.values, rows.row.values.astype(float), el)
         yb, yr = (top, bot) if el.blue_up else (bot, top)
     sol, src = solve_rows(el.name, det, yb, yr, fallback)
 
@@ -124,14 +133,26 @@ class TargetResult:
     frames: list[FrameSpectrum] = field(default_factory=list)
     combined: dict[str, pd.DataFrame] = field(default_factory=dict)
     host_combined: dict[str, pd.DataFrame] = field(default_factory=dict)
+    host_source: dict | None = None
     failed: dict[str, str] = field(default_factory=dict)
 
 
 def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=None, host: str | None = "legacy",
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
-                  trace_shift: float | None = None, reject_doubled: bool = True) -> TargetResult:
-    """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts."""
+                  trace_shift: float | None = None, reject_doubled: bool = True,
+                  transient_mjd: tuple[float, float] | None = None) -> TargetResult:
+    """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts.
+
+    host: where the host's cross-dispersion profile comes from.
+      "legacy"  Legacy Surveys DR9 z-band image;
+      "roman"   a Roman WFI direct image, avoiding `transient_mjd` (start, end) when it can; when the
+                image is inside that window the profile's core (+-3 px) is interpolated over so the
+                transient is not counted as host;
+      "trace"   the target's own dispersed trace, fitted with no point source (for a target whose
+                transient has faded, so all its light is host);
+      None      no host, a linear background only.
+    """
     from . import catalogs
 
     res = TargetResult(ra, dec)
@@ -159,29 +180,50 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
     elif "mag" not in stars and "phot_g_mean_mag" in stars:
         stars = stars.rename(columns={"phot_g_mean_mag": "mag"})
     tmass = catalogs.tmass(ra, dec, 0.25) if tmass is None else tmass
-    img = None
+    img, mask, res.host_source = None, (), None
     if host == "legacy":
         try:
             img = catalogs.legacy_image(ra, dec, "z", size=241)
+            res.host_source = dict(source="legacy", filter="z")
         except Exception as ex:
             log.warning("no Legacy Surveys image (%s); extracting without a host model", ex)
+    elif host == "roman":
+        from .host import roman_image
+
+        try:
+            got = roman_image(ra, dec, avoid_mjd=transient_mjd)
+        except Exception as ex:
+            got = None
+            log.warning("Roman direct-image search failed (%s)", ex)
+        if got is None:
+            log.warning("no Roman direct image; extracting without a host model")
+        else:
+            img = got[:2]
+            res.host_source = dict(source="roman", **got[2])
+            if got[2]["transient_window"]:
+                mask = ((-3, 3),)
+                res.host_source["core_masked"] = True
+    elif host == "trace":
+        res.host_source = dict(source="trace")
     for cut in cutouts:
         hp = None
         if img is not None and cut.wcs is not None:
             from .host import host_profile
 
             try:
-                hp = host_profile(img[0], img[1], cut)
+                hp = host_profile(img[0], img[1], cut, mask_dx=mask)
             except ValueError:
                 hp = None
         try:
-            res.frames.append(reduce_frame(cut, stars, tmass, host=hp, trace_shift=trace_shift,
+            res.frames.append(reduce_frame(cut, stars, tmass, host="trace" if host == "trace" else hp, trace_shift=trace_shift,
                                            reject_doubled=reject_doubled))
         except Exception as ex:
             res.failed[str(cut.meta.get("OBS_ID"))] = f"extract: {ex}"
     for el in {f.meta["element"] for f in res.frames}:
         fr = [f for f in res.frames if f.meta["element"] == el]
-        res.combined[el] = combine(fr, default_bins(el, bin_nm))
+        c = combine(fr, default_bins(el, bin_nm))
+        if len(c) and "flam" in c:  # a host-only fit has no point-source spectrum
+            res.combined[el] = c
         hfr = [f for f in fr if "host_flam" in f.rows]
         if hfr:
             res.host_combined[el] = combine_host(hfr, default_bins(el, bin_nm))

@@ -133,7 +133,7 @@ def predict_trace(cut: Cutout, geom: Geometry) -> TracePosition:
 
 
 def _design(u, frac, profile: CrossProfile, host, model: str):
-    cols = [profile.sample(frac, u)]
+    cols = [] if model.startswith("host_only") else [profile.sample(frac, u)]
     if host is not None and "host" in model:
         cols.append(np.interp(u, host[0], host[1], left=0.0, right=0.0))
     cols.append(np.ones_like(u))
@@ -227,10 +227,14 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
             continue
         cf, cov, chi2 = _wls(A[ok], dd[ok], ee[ok])
         chi2r = chi2 / max(ok.sum() - A.shape[1], 1)
-        rec.update(xc=xc + cut.x0, counts=cf[0], counts_err=float(np.sqrt(cov[0, 0] * max(chi2r, 1.0))), chi2r=chi2r)
+        rec.update(xc=xc + cut.x0, chi2r=chi2r)
+        ih = 0
+        if not model.startswith("host_only"):
+            rec.update(counts=cf[0], counts_err=float(np.sqrt(cov[0, 0] * max(chi2r, 1.0))))
+            ih = 1
         if host is not None and "host" in model:
-            rec["host"] = cf[1]
-            rec["host_err"] = float(np.sqrt(cov[1, 1] * max(chi2r, 1.0)))
+            rec["host"] = cf[ih]
+            rec["host_err"] = float(np.sqrt(cov[ih, ih] * max(chi2r, 1.0)))
         out.append(rec)
     return pd.DataFrame(out)
 
