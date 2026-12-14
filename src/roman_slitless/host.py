@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 from scipy.ndimage import map_coordinates
 
 from .cutout import Cutout
@@ -35,42 +36,86 @@ def host_profile(image: np.ndarray, image_wcs, cut: Cutout, xrange=(-60, 60), yr
     return dx, prof / prof.max()
 
 
-def trace_profile(cut: Cutout, pos, half: int = 20, bg: tuple[int, int] = (30, 45)) -> tuple[np.ndarray, np.ndarray]:
+def trace_profile(cut: Cutout, pos, reach: int = 160, frac: float = 0.05, min_half: int = 8,
+                  max_half: int = 120) -> tuple[np.ndarray, np.ndarray]:
     """The source's own cross-dispersion profile from the dispersed image: (dx in px, profile with peak 1).
 
-    For a target with no transient (only the host is left), every row of its trace is host light, so
-    the median over the trace's rows of each column's background-subtracted flux is the host profile.
-    Columns between `bg` px either side give the per-row background. Beyond +-half the profile is zero,
-    so the host flux is the flux inside that aperture.
+    For a target with no transient left, every row of its trace is host light, so the median over the
+    trace's rows of each column is the host profile. It is measured out to +-reach px so that a large,
+    nearby galaxy is not mistaken for sky: the sky is a low percentile of that wide profile, and the
+    profile ends where it falls below `frac` of its peak on each side (between min_half and max_half).
+    Zero beyond that, so the host flux is the flux inside that aperture. Use `host_window` for the fit.
     """
     lo, hi = sorted((pos.y_blue, pos.y_red))
     rows = np.arange(max(int(np.ceil(lo)), 0), min(int(np.floor(hi)), cut.sci.shape[0] - 1) + 1)
     if len(rows) < 10:
         raise ValueError("too few trace rows on the cutout for a profile")
-    dx = np.arange(-bg[1], bg[1] + 1).astype(float)
-    good = cut.good()
-    img = np.where(good, cut.sci, np.nan)
+    dx = np.arange(-reach, reach + 1).astype(float)
+    img = np.where(cut.good(), cut.sci, np.nan)
     ny, nx = img.shape
     stack = np.full((len(rows), len(dx)), np.nan)
     for i, r in enumerate(rows):
         xs = pos.x(r) + dx
-        if xs[0] < 0 or xs[-1] > nx - 2:
-            continue
-        x0 = np.floor(xs).astype(int)
-        w = xs - x0
-        v = img[r, x0] * (1 - w) + img[r, x0 + 1] * w
-        side = (np.abs(dx) >= bg[0]) & np.isfinite(v)
-        if side.sum() < 8:
-            continue
-        stack[i] = v - np.median(v[side])
-    prof = np.nanmedian(stack, axis=0)
-    keep = np.abs(dx) <= half
-    if not np.isfinite(prof[keep]).sum() > half:
-        raise ValueError("no usable trace rows for a profile")
-    prof = np.where(keep & np.isfinite(prof), np.clip(prof, 0, None), 0.0)
-    if prof.max() <= 0:
+        ok = (xs >= 0) & (xs <= nx - 2)
+        x0 = np.floor(xs[ok]).astype(int)
+        w = xs[ok] - x0
+        stack[i, ok] = img[r, x0] * (1 - w) + img[r, x0 + 1] * w
+    wide = np.nanmedian(stack, axis=0)
+    if np.isfinite(wide).sum() < len(dx) // 2:
+        raise ValueError("the trace is too close to the detector edge for a profile")
+    # light smoothing so single hot columns do not set the aperture
+    sm = np.convolve(np.nan_to_num(wide, nan=np.nanmedian(wide)), np.ones(5) / 5, mode="same")
+    sky = np.nanpercentile(sm, 15)
+    prof = sm - sky
+    core = np.abs(dx) <= 3
+    peak = prof[core].max()
+    if not peak > 0:
         raise ValueError("no source light along the trace")
+    below = prof < frac * peak
+    right = np.argmax(below & (dx > 0)) if (below & (dx > 0)).any() else len(dx) - 1
+    left = len(dx) - 1 - np.argmax((below & (dx < 0))[::-1]) if (below & (dx < 0)).any() else 0
+    half = int(np.clip(max(dx[right], -dx[left]), min_half, max_half))
+    prof = np.where(np.abs(dx) <= half, np.clip(prof, 0, None), 0.0)
     return dx, prof / prof.max()
+
+
+def host_window(profile: tuple[np.ndarray, np.ndarray], wings: int = 40) -> tuple[int, int]:
+    """A fit window covering the whole host profile plus `wings` px of sky either side, so the background
+    is set by sky and not by the galaxy itself."""
+    dx, p = profile
+    half = int(np.max(np.abs(dx[p > 0]))) if (p > 0).any() else 15
+    return -(half + wings), half + wings
+
+
+def host_center(image: np.ndarray, image_wcs, ra: float, dec: float, radius_arcsec: float = 6.0,
+                pixscale: float = 0.11, stars: pd.DataFrame | None = None):
+    """The host's nucleus near (ra, dec) on a direct image: (ra, dec, offset in arcsec, size sigma in px), or None.
+
+    The brightest point of the smoothed, sky-subtracted image within `radius_arcsec`, skipping Gaia
+    stars (`stars` with ra, dec) within 1.5". The size is the light-weighted RMS radius within 3x that radius.
+    """
+    from scipy.ndimage import gaussian_filter
+
+    img = np.nan_to_num(image - np.nanpercentile(image, 30))
+    sm = gaussian_filter(img, 2.0)
+    x0, y0 = image_wcs.all_world2pix([[ra, dec]], 0)[0]
+    yy, xx = np.indices(img.shape)
+    rr = np.hypot(xx - x0, yy - y0)
+    allow = rr <= radius_arcsec / pixscale
+    if stars is not None and len(stars):
+        sx, sy = image_wcs.all_world2pix(np.c_[stars.ra, stars.dec], 0).T
+        for a, b in zip(sx, sy):
+            allow &= np.hypot(xx - a, yy - b) > 1.5 / pixscale
+    if not allow.any() or not (sm[allow] > 0).any():
+        return None
+    k = np.argmax(np.where(allow, sm, -np.inf))
+    yc, xc = np.unravel_index(k, sm.shape)
+    rc = np.hypot(xx - xc, yy - yc)
+    m = (rc <= 3 * radius_arcsec / pixscale) & (img > 0)
+    size = float(np.sqrt(np.sum(img[m] * rc[m] ** 2) / np.sum(img[m]))) if m.any() else np.nan
+    hra, hdec = image_wcs.all_pix2world([[xc, yc]], 0)[0]
+    off = float(np.hypot((hra - ra) * np.cos(np.radians(dec)), hdec - dec) * 3600)
+    return float(hra), float(hdec), off, size
 
 
 IMAGING_PREFERENCE = ("F158", "F146", "F129", "F184", "F106", "F213", "F087", "F062")

@@ -79,11 +79,12 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         pos.shift = float(trace_shift)
     if from_trace:
         # no transient left: the host's profile comes from its own trace, fitted without a point source
-        from .host import trace_profile
+        from .host import host_window, trace_profile
 
         host = trace_profile(cut, pos)
-        model = model or "host_only+linear"
-        window = window or (-15, 15)
+        # constant sky only: a slope over a window this wide would trade off with the galaxy's wings
+        model = model or "host_only"
+        window = window or host_window(host)
     rows = extract_rows(cut, pos, profile, host=host, model=model, window=window)
 
     xabs, yabs = cut.xpix + cut.x0, cut.ypix + cut.y0
@@ -141,7 +142,7 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
                   trace_shift: float | None = None, reject_doubled: bool = True,
-                  transient_mjd: tuple[float, float] | None = None) -> TargetResult:
+                  transient_mjd: tuple[float, float] | None = None, center_on_host: bool = False) -> TargetResult:
     """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts.
 
     host: where the host's cross-dispersion profile comes from.
@@ -152,10 +153,26 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
       "trace"   the target's own dispersed trace, fitted with no point source (for a target whose
                 transient has faded, so all its light is host);
       None      no host, a linear background only.
+    center_on_host: with host="trace", extract at the host's nucleus found on a Roman direct image
+    within 6" (`host.host_center`) instead of at (ra, dec). For large, nearby hosts the transient is
+    often several arcsec from the nucleus.
     """
     from . import catalogs
 
     res = TargetResult(ra, dec)
+    center = None
+    if host == "trace" and center_on_host and cutouts is None:
+        from .host import host_center, roman_image
+
+        if stars is None:
+            stars = catalogs.gaia(ra, dec, 0.25)
+        try:
+            got = roman_image(ra, dec)
+            center = got and host_center(got[0], got[1], ra, dec, stars=stars.rename(columns={"phot_g_mean_mag": "mag"}))
+        except Exception as ex:
+            log.warning("host centre search failed (%s); extracting at the given position", ex)
+        if center:
+            ra, dec = center[0], center[1]
     if cutouts is None:
         from .l2 import l2_cutout
         from .mast import find_exposures
@@ -205,6 +222,9 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
                 res.host_source["core_masked"] = True
     elif host == "trace":
         res.host_source = dict(source="trace")
+        if center:
+            res.host_source.update(center_ra=center[0], center_dec=center[1], center_offset_arcsec=center[2],
+                                   size_px=center[3], center_image=got[2]["obs_id"])
     for cut in cutouts:
         hp = None
         if img is not None and cut.wcs is not None:
