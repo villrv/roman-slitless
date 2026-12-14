@@ -24,7 +24,10 @@ def gaia(ra: float, dec: float, radius_deg: float = 0.2, gmax: float = 20.0) -> 
     q = ("SELECT source_id, ra, dec, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source "
          f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius_deg})) "
          f"AND phot_g_mean_mag < {gmax}")
-    g = _tap_csv(GAIA_TAP, q)
+    try:
+        g = _tap_csv(GAIA_TAP, q)
+    except Exception:  # the ESA archive goes down at times (returns an HTML page); IRSA mirrors DR3
+        g = _tap_csv(IRSA_TAP, q.replace("gaiadr3.gaia_source", "gaia_dr3_source"))
     return g.rename(columns={"source_id": "id", "phot_g_mean_mag": "mag"})
 
 

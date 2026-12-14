@@ -78,6 +78,18 @@ def combine(frames: list[FrameSpectrum], edges_nm) -> pd.DataFrame:
     return out
 
 
+def combine_host(frames: list[FrameSpectrum], edges_nm) -> pd.DataFrame:
+    """`combine` for the fitted host component (host_flam, host_flam_err) instead of the point source.
+
+    The host is extended along the dispersion too, so its spectrum is smoothed by its size in y.
+    """
+    swapped = []
+    for f in frames:
+        r = f.rows.drop(columns=["flam", "flam_err"]).rename(columns={"host_flam": "flam", "host_flam_err": "flam_err"})
+        swapped.append(FrameSpectrum(r, f.meta))
+    return combine(swapped, edges_nm)
+
+
 def default_bins(element: str, width_nm: float | None = None):
     """Bin edges covering the element's useful range."""
     if element.upper() == "PRISM":

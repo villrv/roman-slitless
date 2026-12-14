@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from roman_slitless.skyportal import UNITS, spectrum_payload
-from roman_slitless.spectrum import FrameSpectrum, bin_rows, bin_wavelength, combine
+from roman_slitless.spectrum import FrameSpectrum, bin_rows, bin_wavelength, combine, combine_host
 
 
 def _rows(f=2e-20, e=1e-21, n=40, offset=0.0):
@@ -24,6 +24,13 @@ def test_combine_two_exposures_halves_the_variance():
     assert (c.nframes == 2).all()
     assert np.allclose(c.flam, 2e-20)
     assert np.all(c.flam_err < single.flam_err)
+
+
+def test_combine_host_uses_the_host_columns():
+    r = _rows().assign(host_flam=5e-20, host_flam_err=2e-21)
+    c = combine_host([FrameSpectrum(r, dict(obs_id="a"))], np.arange(1000, 1401, 50))
+    assert np.allclose(c.flam, 5e-20)
+    assert (c.nframes == 1).all()
 
 
 def test_payload_units_and_conversion():

@@ -210,7 +210,7 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
     ny, nx = cut.sci.shape
     out = []
     for r in rows:
-        rec = dict(row=int(r) + cut.y0, xc=np.nan, counts=np.nan, counts_err=np.nan, chi2r=np.nan, host=np.nan,
+        rec = dict(row=int(r) + cut.y0, xc=np.nan, counts=np.nan, counts_err=np.nan, chi2r=np.nan, host=np.nan, host_err=np.nan,
                    frac=float(pos.frac(r)))
         xc = float(pos.x(r))
         cols = np.arange(int(round(xc)) + lo, int(round(xc)) + hi + 1)
@@ -230,6 +230,7 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
         rec.update(xc=xc + cut.x0, counts=cf[0], counts_err=float(np.sqrt(cov[0, 0] * max(chi2r, 1.0))), chi2r=chi2r)
         if host is not None and "host" in model:
             rec["host"] = cf[1]
+            rec["host_err"] = float(np.sqrt(cov[1, 1] * max(chi2r, 1.0)))
         out.append(rec)
     return pd.DataFrame(out)
 

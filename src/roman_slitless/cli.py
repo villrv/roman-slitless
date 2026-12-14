@@ -46,6 +46,8 @@ def _extract(a):
         f.rows.to_csv(out / "frames" / f"{f.meta['obs_id']}.csv", index=False)
     for el, c in res.combined.items():
         c.to_csv(out / f"{el.lower()}_combined.csv", index=False)
+    for el, c in res.host_combined.items():
+        c.to_csv(out / f"host_{el.lower()}_combined.csv", index=False)
     summary = analysis_results(res)["results"]
     summary["frames"] = jsonable([f.meta for f in res.frames])
     (out / "summary.json").write_text(json.dumps(summary, indent=1, allow_nan=False))

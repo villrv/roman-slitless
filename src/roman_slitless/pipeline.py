@@ -21,7 +21,7 @@ from .extract import (
     tie_2mass,
 )
 from .geometry import DOUBLED, doubling, edge_crossings, fit_geometry, star_traces
-from .spectrum import FrameSpectrum, combine, default_bins
+from .spectrum import FrameSpectrum, combine, combine_host, default_bins
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +97,12 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     fac = tie.factor(wl)
     rows["wavelength_nm"], rows["sens"] = wl, sens
     rows["flam"], rows["flam_err"] = rows.counts / sens * fac, rows.counts_err / sens * fac
+    host_sum = np.nan
+    if host is not None and np.isfinite(rows.host).any():
+        # the host coefficient scales a peak-1 profile; the whole profile is the host's flux in that row
+        host_sum = float(np.sum(host[1]))
+        rows["host_flam"] = rows.host * host_sum / sens * fac
+        rows["host_flam_err"] = rows.host_err * host_sum / sens * fac
     meta = dict(
         obs_id=cut.meta.get("OBS_ID"), element=el.name, detector=det, mjd_mid=cut.meta.get("MJD_MID"),
         exptime=cut.meta.get("EXPTIME"), level=cut.meta.get("LEVEL"),
@@ -106,7 +112,7 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         y_blue_geometry=fallback.y_blue, y_red_geometry=fallback.y_red,
         geometry=geom.summary(), nstars_profile=profile.nstars, doubling=dbl,
         tie=dict(dJ=tie.dJ, dH=tie.dH, eJ=tie.eJ, eH=tie.eH, n=tie.n, source=tie.source),
-        model=model or ("host+linear" if host is not None else "linear"), window=window,
+        model=model or ("host+linear" if host is not None else "linear"), window=window, host_profile_sum=host_sum,
     )
     return FrameSpectrum(rows, meta)
 
@@ -117,6 +123,7 @@ class TargetResult:
     dec: float
     frames: list[FrameSpectrum] = field(default_factory=list)
     combined: dict[str, pd.DataFrame] = field(default_factory=dict)
+    host_combined: dict[str, pd.DataFrame] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
 
 
@@ -175,4 +182,7 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
     for el in {f.meta["element"] for f in res.frames}:
         fr = [f for f in res.frames if f.meta["element"] == el]
         res.combined[el] = combine(fr, default_bins(el, bin_nm))
+        hfr = [f for f in fr if "host_flam" in f.rows]
+        if hfr:
+            res.host_combined[el] = combine_host(hfr, default_bins(el, bin_nm))
     return res
