@@ -87,7 +87,12 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         # constant sky only: a slope over a window this wide would trade off with the galaxy's wings
         model = model or "host_only"
         window = window or host_window(host)
-    rows = extract_rows(cut, pos, profile, host=host, model=model, window=window)
+    rows_in = None
+    if edge_slack > 0:
+        # the trace may sit edge_slack rows off its prediction: extract far enough past both ends to see its edges
+        pad = (15 if el.name == "PRISM" else 25) + int(np.ceil(edge_slack))
+        rows_in = np.arange(int(min(pos.y_blue, pos.y_red)) - pad, int(max(pos.y_blue, pos.y_red)) + pad + 1)
+    rows = extract_rows(cut, pos, profile, rows=rows_in, host=host, model=model, window=window)
 
     xabs, yabs = cut.xpix + cut.x0, cut.ypix + cut.y0
     fallback = geometry_solution(geom, xabs, yabs)
