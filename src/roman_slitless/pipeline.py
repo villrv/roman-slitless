@@ -46,7 +46,7 @@ def star_pixels(cut: Cutout, cat: pd.DataFrame):
 def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = None, host=None,
                  model: str | None = None, window: tuple[int, int] | None = None,
                  trace_shift: float | None = None, min_trace_snr: float = 30.0,
-                 reject_doubled: bool = True) -> FrameSpectrum:
+                 reject_doubled: bool = True, edge_slack: float = 0.0) -> FrameSpectrum:
     """Extract the target in one cutout.
 
     stars: Gaia-like catalogue (ra, dec, mag) for the trace geometry and profiles. tmass: 2MASS
@@ -57,6 +57,8 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     the target's own trace. A target fainter than its host needs it measured on imaging, since
     the fit then follows the host.
     reject_doubled: refuse a frame whose star traces show a second image (`geometry.doubling`).
+    edge_slack: rows by which the target's position along the dispersion is uncertain; a measured trace
+    edge that far from the geometry's prediction still anchors the wavelengths (`extract.solve_rows`).
     """
     el = ELEMENTS[cut.element]
     det = cut.detector
@@ -96,7 +98,7 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     if snr > min_trace_snr:
         top, bot = edge_crossings(sig.values, rows.row.values.astype(float), el)
         yb, yr = (top, bot) if el.blue_up else (bot, top)
-    sol, src = solve_rows(el.name, det, yb, yr, fallback)
+    sol, src = solve_rows(el.name, det, yb, yr, fallback, slack=edge_slack)
 
     table = load_absflux(el.name, det)
     wl, sens = sol.evaluate(rows.row.values, table)
@@ -117,7 +119,7 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
         obs_id=cut.meta.get("OBS_ID"), element=el.name, detector=det, mjd_mid=cut.meta.get("MJD_MID"),
         exptime=cut.meta.get("EXPTIME"), level=cut.meta.get("LEVEL"),
         x_direct=float(xabs), y_direct=float(yabs), trace_dx=pos.dx, trace_tilt=pos.tilt, trace_shift=pos.shift,
-        trace_refined_bands=pos.refined_bands, trace_snr=float(snr), wavelength_from=src,
+        trace_refined_bands=pos.refined_bands, trace_snr=float(snr), wavelength_from=src, edge_slack=float(edge_slack),
         y_blue=sol.y_blue, y_red=sol.y_red, stretch=sol.stretch,
         y_blue_geometry=fallback.y_blue, y_red_geometry=fallback.y_red,
         geometry=geom.summary(), nstars_profile=profile.nstars, doubling=dbl,
@@ -160,7 +162,7 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
     from . import catalogs
 
     res = TargetResult(ra, dec)
-    center = None
+    center, ra0, dec0 = None, ra, dec
     if host == "trace" and center_on_host and cutouts is None:
         from .host import host_center, roman_image
 
@@ -236,9 +238,18 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
                 hp = host_profile(img[0], img[1], cut, mask_dx=mask)
             except ValueError:
                 hp = None
+        # Re-centred on the nucleus: the light that sets the trace's edges (and the lines) need not come from
+        # there. Allow the measured edges to sit as far off as the given position is along the dispersion, so
+        # they, not the assumed centre, anchor the wavelengths (2018ktn: nucleus 12 rows off, lines shifted 40-100 nm).
+        slack = 0.0
+        if center and cut.wcs is not None:
+            try:
+                slack = abs(float(cut.world_to_pix(ra0, dec0)[1][0]) - cut.ypix) + 2.0
+            except Exception:
+                slack = 0.0
         try:
             res.frames.append(reduce_frame(cut, stars, tmass, host="trace" if host == "trace" else hp, trace_shift=trace_shift,
-                                           reject_doubled=reject_doubled))
+                                           reject_doubled=reject_doubled, edge_slack=slack))
         except Exception as ex:
             res.failed[str(cut.meta.get("OBS_ID"))] = f"extract: {ex}"
     for el in {f.meta["element"] for f in res.frames}:

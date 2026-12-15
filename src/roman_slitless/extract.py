@@ -240,8 +240,11 @@ def extract_rows(cut: Cutout, pos: TracePosition, profile: CrossProfile, rows=No
 
 
 def solve_rows(element: str, detector: str, y_blue: float, y_red: float, fallback: RowSolution | None,
-               tolerance: float = 0.05):
-    """(solution, source): from measured edges when they are trustworthy, else from the fallback."""
+               tolerance: float = 0.05, slack: float = 0.0):
+    """(solution, source): from measured edges when they are trustworthy, else from the fallback.
+
+    slack: extra rows a single measured edge may sit from the fallback's and still be used, for when the
+    fallback's own position is uncertain by that much (a host extraction re-centred on its nucleus)."""
     el = ELEMENTS[element]
     if fallback is not None and not (np.isfinite(fallback.stretch) and np.isfinite(fallback.y_ref)):
         fallback = None  # a NaN fallback would silently blank every wavelength
@@ -250,9 +253,10 @@ def solve_rows(element: str, detector: str, y_blue: float, y_red: float, fallbac
         return RowSolution.from_edges(element, detector, y_blue, y_red), "edges"
     if fallback is None:
         return None, "none"
-    if np.isfinite(y_red) and abs(y_red - fallback.y_red) < 0.05 * el.n_index * fallback.stretch:
+    tol = 0.05 * el.n_index * fallback.stretch + slack
+    if np.isfinite(y_red) and abs(y_red - fallback.y_red) < tol:
         return RowSolution.from_red_edge(element, detector, y_red, fallback.stretch), "red edge"
-    if np.isfinite(y_blue) and abs(y_blue - fallback.y_blue) < 0.05 * el.n_index * fallback.stretch:
+    if np.isfinite(y_blue) and abs(y_blue - fallback.y_blue) < tol:
         return fallback.shifted(y_blue - fallback.y_blue), "blue edge"
     return fallback, "geometry"
 
