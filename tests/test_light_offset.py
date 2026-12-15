@@ -39,7 +39,6 @@ def test_two_roll_angles_fix_the_offset_in_both_directions():
 
 
 def test_outlier_frame_is_clipped():
-    off = np.array([1.0, 0.0])
     J = np.array([9.0, 0.0])
     frames = [_frame(J, 9.0) for _ in range(5)] + [_frame(J, 60.0)]
     fit = fit_light_offset(frames)
