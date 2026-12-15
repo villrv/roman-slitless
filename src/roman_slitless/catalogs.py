@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 
 import numpy as np
 import pandas as pd
@@ -13,8 +14,20 @@ IRSA_TAP = "https://irsa.ipac.caltech.edu/TAP/sync"
 LS_CUTOUT = "https://www.legacysurvey.org/viewer/fits-cutout"
 
 
-def _tap_csv(url: str, query: str) -> pd.DataFrame:
-    r = requests.get(url, params=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query), timeout=300)
+def _tap_csv(url: str, query: str, tries: int = 4, wait: float = 30.0) -> pd.DataFrame:
+    """Run an ADQL query, retrying connection failures, timeouts and 429/5xx answers with growing waits
+    (30, 90, 270 s by default): IRSA refuses or drops connections when many jobs query it at once."""
+    for i in range(tries):
+        try:
+            r = requests.get(url, params=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=query),
+                             timeout=(60, 300))
+            if r.status_code == 429 or r.status_code >= 500:
+                r.raise_for_status()
+            break
+        except (requests.ConnectionError, requests.Timeout, requests.HTTPError):
+            if i == tries - 1:
+                raise
+            time.sleep(wait * 3 ** i)
     r.raise_for_status()
     return pd.read_csv(io.StringIO(r.text))
 
@@ -25,7 +38,7 @@ def gaia(ra: float, dec: float, radius_deg: float = 0.2, gmax: float = 20.0) -> 
          f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius_deg})) "
          f"AND phot_g_mean_mag < {gmax}")
     try:
-        g = _tap_csv(GAIA_TAP, q)
+        g = _tap_csv(GAIA_TAP, q, tries=1)  # no retries here: IRSA is the fallback
     except Exception:  # the ESA archive goes down at times (returns an HTML page); IRSA mirrors DR3
         g = _tap_csv(IRSA_TAP, q.replace("gaiadr3.gaia_source", "gaia_dr3_source"))
     return g.rename(columns={"source_id": "id", "phot_g_mean_mag": "mag"})
