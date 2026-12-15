@@ -97,6 +97,22 @@ def default_bins(element: str, width_nm: float | None = None):
     return np.arange(1000.0, 1900.0 + 1e-6, width_nm or 25.0)
 
 
+# nm per detector row along the trace, measured on flight frames (Dec 2026): the grism is flat; the prism a
+# quartic in wavelength (nm), 1.9 nm/px at 0.75 um rising to 8.9 at 1.8 um (rms 0.03 nm/px about the fit)
+GRISM_NM_PER_PX = 1.06
+PRISM_NM_PER_PX = (6.74667e-12, -4.01451e-08, 8.0566e-05, -0.0573467, 14.383)
+
+
+def native_bins(element: str, px: float = 2.0):
+    """Bin edges `px` detector rows wide (2 rows: about one resolution element) over the element's range."""
+    if element.upper() != "PRISM":
+        return np.arange(1000.0, 1900.0 + 1e-6, px * GRISM_NM_PER_PX)
+    edges = [760.0]
+    while edges[-1] < 1800.0:
+        edges.append(edges[-1] + px * float(np.polyval(PRISM_NM_PER_PX, edges[-1])))
+    return np.array(edges)
+
+
 def to_cgs(df: pd.DataFrame) -> pd.DataFrame:
     """Wavelength in A and f_lambda in erg s^-1 cm^-2 A^-1."""
     out = df.copy()
