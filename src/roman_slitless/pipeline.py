@@ -46,7 +46,7 @@ def star_pixels(cut: Cutout, cat: pd.DataFrame):
 def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = None, host=None,
                  model: str | None = None, window: tuple[int, int] | None = None,
                  trace_shift: float | None = None, min_trace_snr: float = 30.0,
-                 reject_doubled: bool = True, edge_slack: float = 0.0) -> FrameSpectrum:
+                 reject_doubled: bool = True, edge_slack: float = 0.0, row_reject: float | None = None) -> FrameSpectrum:
     """Extract the target in one cutout.
 
     stars: Gaia-like catalogue (ra, dec, mag) for the trace geometry and profiles. tmass: 2MASS
@@ -57,6 +57,9 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     the target's own trace. A target fainter than its host needs it measured on imaging, since
     the fit then follows the host.
     reject_doubled: refuse a frame whose star traces show a second image (`geometry.doubling`).
+    row_reject: drop rows whose profile fit has chi2/dof above this many times the median of the 15 rows
+    around it (a fit the profile cannot describe: a glitch, not a line, which keeps a smooth chi2 rise);
+    None keeps every row. Dropped rows keep their counts but get NaN fluxes and rejected=True.
     edge_slack: rows by which the target's position along the dispersion is uncertain; a measured trace
     edge that far from the geometry's prediction still anchors the wavelengths (`extract.solve_rows`).
     """
@@ -114,17 +117,26 @@ def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = 
     fac = tie.factor(wl)
     rows["wavelength_nm"], rows["sens"] = wl, sens
     rows["flam"], rows["flam_err"] = rows.counts / sens * fac, rows.counts_err / sens * fac
+    n_rejected = 0
+    if row_reject:
+        med = rows.chi2r.rolling(15, center=True, min_periods=5).median()
+        bad = (rows.chi2r > row_reject * med).fillna(False)
+        rows["rejected"] = bad
+        n_rejected = int(bad.sum())
     host_sum = np.nan
     if host is not None and np.isfinite(rows.host).any():
         # the host coefficient scales a peak-1 profile; the whole profile is the host's flux in that row
         host_sum = float(np.sum(host[1]))
         rows["host_flam"] = rows.host * host_sum / sens * fac
         rows["host_flam_err"] = rows.host_err * host_sum / sens * fac
+    if n_rejected:
+        rows.loc[rows.rejected, [c for c in ("flam", "flam_err", "host_flam", "host_flam_err") if c in rows]] = np.nan
     meta = dict(
         obs_id=cut.meta.get("OBS_ID"), element=el.name, detector=det, mjd_mid=cut.meta.get("MJD_MID"),
         exptime=cut.meta.get("EXPTIME"), level=cut.meta.get("LEVEL"),
         x_direct=float(xabs), y_direct=float(yabs), trace_dx=pos.dx, trace_tilt=pos.tilt, trace_shift=pos.shift,
         trace_refined_bands=pos.refined_bands, trace_snr=float(snr), wavelength_from=src, edge_slack=float(edge_slack),
+        row_reject=row_reject, rows_rejected=n_rejected,
         y_blue=sol.y_blue, y_red=sol.y_red, stretch=sol.stretch,
         y_blue_geometry=fallback.y_blue, y_red_geometry=fallback.y_red,
         geometry=geom.summary(), nstars_profile=profile.nstars, doubling=dbl,
@@ -149,7 +161,8 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
                   bin_nm: float = 25.0, workers: int = 4, cutouts: list[Cutout] | None = None,
                   stars: pd.DataFrame | None = None, tmass: pd.DataFrame | None = None,
                   trace_shift: float | None = None, reject_doubled: bool = True,
-                  transient_mjd: tuple[float, float] | None = None, center_on_host: bool = False) -> TargetResult:
+                  transient_mjd: tuple[float, float] | None = None, center_on_host: bool = False,
+                  row_reject: float | None = None) -> TargetResult:
     """Reduce every L2 slitless exposure covering (ra, dec), or the given cutouts.
 
     host: where the host's cross-dispersion profile comes from.
@@ -160,6 +173,7 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
       "trace"   the target's own dispersed trace, fitted with no point source (for a target whose
                 transient has faded, so all its light is host);
       None      no host, a linear background only.
+    row_reject: passed to `reduce_frame` (off by default).
     center_on_host: with host="trace", extract at the host's nucleus found on a Roman direct image
     within 6" (`host.host_center`) instead of at (ra, dec). For large, nearby hosts the transient is
     often several arcsec from the nucleus.
@@ -254,7 +268,7 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
                 slack = 0.0
         try:
             res.frames.append(reduce_frame(cut, stars, tmass, host="trace" if host == "trace" else hp, trace_shift=trace_shift,
-                                           reject_doubled=reject_doubled, edge_slack=slack))
+                                           reject_doubled=reject_doubled, edge_slack=slack, row_reject=row_reject))
         except Exception as ex:
             res.failed[str(cut.meta.get("OBS_ID"))] = f"extract: {ex}"
     for el in {f.meta["element"] for f in res.frames}:
