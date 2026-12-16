@@ -60,5 +60,31 @@ def test_one_roll_angle_gives_its_projection_and_shifts_faint_frames():
     assert not np.allclose(wl0, faint.rows.wavelength_nm, equal_nan=True)
 
 
+def test_one_roll_angle_across_the_detector_stays_small():
+    # 2026anih: 12 frames at one roll, dispersion directions differing by <1% across the detector, edges
+    # 1-3 rows off. The fit must give that roll's projection (~0.2 arcsec), not a huge unconstrained offset.
+    rng = np.random.default_rng(2)
+    Js = [np.array([3.78, -8.63]), np.array([3.81, -8.62])]
+    frames = [_frame(J, 1.5, noise=1.0, rng=rng) for J in Js for _ in range(6)]
+    fit = fit_light_offset(frames)
+    assert fit["rank"] == 1 and "rejected" not in fit
+    assert np.hypot(fit["east_arcsec"], fit["north_arcsec"]) < 0.5
+    # projected onto another roll angle it moves the faint frame by about a row, not ~100
+    faint = _frame(np.array([5.64, -7.66]), 0.0, src="geometry")
+    apply_light_offset(frames + [faint], fit)
+    assert abs(faint.meta["light_offset_rows"]) < 3
+
+
+def test_implausible_offset_is_rejected_and_not_applied():
+    J = np.array([9.0, 0.0])
+    frames = [_frame(J, 90.0) for _ in range(3)]  # 10 arcsec: a misread edge
+    faint = _frame(J, 0.0, src="geometry")
+    wl0 = faint.rows.wavelength_nm.copy()
+    fit = fit_light_offset(frames)
+    assert "rejected" in fit
+    assert apply_light_offset(frames + [faint], fit) == 0
+    assert faint.meta["wavelength_from"] == "geometry" and np.allclose(wl0, faint.rows.wavelength_nm, equal_nan=True)
+
+
 def test_too_few_edge_frames():
     assert fit_light_offset([_frame([9.0, 0.0], 5.0)]) is None

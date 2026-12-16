@@ -46,7 +46,8 @@ def star_pixels(cut: Cutout, cat: pd.DataFrame):
 def reduce_frame(cut: Cutout, stars: pd.DataFrame, tmass: pd.DataFrame | None = None, host=None,
                  model: str | None = None, window: tuple[int, int] | None = None,
                  trace_shift: float | None = None, min_trace_snr: float = 30.0,
-                 reject_doubled: bool = True, edge_slack: float = 0.0, row_reject: float | None = None) -> FrameSpectrum:
+                 reject_doubled: bool = True, edge_slack: float = 0.0,
+                 row_reject: float | None = None) -> FrameSpectrum:
     """Extract the target in one cutout.
 
     stars: Gaia-like catalogue (ra, dec, mag) for the trace geometry and profiles. tmass: 2MASS
@@ -169,7 +170,8 @@ def edge_shift(meta: dict) -> float | None:
     return {"edges": (db + dr) / 2, "red edge": dr, "blue edge": db}.get(meta.get("wavelength_from"))
 
 
-def fit_light_offset(frames, min_frames: int = 2, clip: float = 3.0, floor_rows: float = 2.0) -> dict | None:
+def fit_light_offset(frames, min_frames: int = 2, clip: float = 3.0, floor_rows: float = 2.0,
+                     rcond: float = 0.1, max_arcsec: float = 5.0) -> dict | None:
     """Where the target's light is relative to the extraction position, from its frames with measured edges.
 
     Frames taken at different roll angles project a sky offset onto the dispersion differently, so the
@@ -177,6 +179,13 @@ def fit_light_offset(frames, min_frames: int = 2, clip: float = 3.0, floor_rows:
     directions; at one roll angle only its component along that dispersion (a least-norm solution).
     Robust: frames more than max(clip x MAD, floor_rows) from the fit are dropped. None when fewer than
     min_frames frames have edges.
+
+    rcond: sky directions whose singular value is below rcond x the largest are left at zero (the same
+    cut as `rank`). Frames at one roll angle differ slightly in dispersion direction across the detector,
+    so a small rcond fits the unconstrained direction from those differences and returns offsets of tens
+    to hundreds of arcsec that then shift the other roll angles' wavelengths by hundreds of rows.
+    max_arcsec: a larger offset means an edge was misread, not light displaced; it is returned with
+    `rejected` set and `apply_light_offset` ignores it.
     """
     A, s = [], []
     for f in frames:
@@ -190,20 +199,25 @@ def fit_light_offset(frames, min_frames: int = 2, clip: float = 3.0, floor_rows:
     A, s = np.asarray(A, float), np.asarray(s, float)
     keep = np.ones(len(s), bool)
     for _ in range(10):
-        off = np.linalg.lstsq(A[keep], s[keep], rcond=1e-3)[0]
+        off = np.linalg.lstsq(A[keep], s[keep], rcond=rcond)[0]
         res = s - A @ off
         new = np.abs(res) <= max(clip * 1.4826 * np.median(np.abs(res[keep])), floor_rows)
         if new.sum() < min_frames or (new == keep).all():
             break
         keep = new
     sv = np.linalg.svd(A[keep], compute_uv=False)
-    return dict(east_arcsec=float(off[0]), north_arcsec=float(off[1]), n_frames=int(keep.sum()), n_edges=len(s),
-                rms_rows=float(np.sqrt(np.mean(res[keep] ** 2))), rank=int((sv > 0.1 * sv[0]).sum()))
+    out = dict(east_arcsec=float(off[0]), north_arcsec=float(off[1]), n_frames=int(keep.sum()), n_edges=len(s),
+               rms_rows=float(np.sqrt(np.mean(res[keep] ** 2))), rank=int((sv > rcond * sv[0]).sum()))
+    if np.hypot(*off) > max_arcsec:
+        out["rejected"] = f"offset {np.hypot(*off):.1f} arcsec > {max_arcsec:g}"
+    return out
 
 
 def apply_light_offset(frames, offset: dict, min_rows: float = 0.5) -> int:
     """Shift the wavelengths of frames that had no edge of their own (wavelength_from "geometry") by the
     fitted light offset projected onto their dispersion; returns how many were shifted."""
+    if offset.get("rejected"):
+        return 0
     n = 0
     off = np.array([offset["east_arcsec"], offset["north_arcsec"]])
     for f in frames:
@@ -268,7 +282,8 @@ def reduce_target(ra: float, dec: float, elements=("PRISM", "GRISM"), obs_ids=No
             stars = catalogs.gaia(ra, dec, 0.25)
         try:
             got = roman_image(ra, dec)
-            center = got and host_center(got[0], got[1], ra, dec, stars=stars.rename(columns={"phot_g_mean_mag": "mag"}))
+            center = got and host_center(got[0], got[1], ra, dec,
+                                         stars=stars.rename(columns={"phot_g_mean_mag": "mag"}))
         except Exception as ex:
             log.warning("host centre search failed (%s); extracting at the given position", ex)
         if center:
