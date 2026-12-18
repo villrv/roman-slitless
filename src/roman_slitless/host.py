@@ -37,7 +37,7 @@ def host_profile(image: np.ndarray, image_wcs, cut: Cutout, xrange=(-60, 60), yr
 
 
 def trace_profile(cut: Cutout, pos, reach: int = 160, frac: float = 0.05, min_half: int = 8,
-                  max_half: int = 120) -> tuple[np.ndarray, np.ndarray]:
+                  max_half: int = 120, rise: float = 1.5) -> tuple[np.ndarray, np.ndarray, tuple[int, int]]:
     """The source's own cross-dispersion profile from the dispersed image: (dx in px, profile with peak 1).
 
     For a target with no transient left, every row of its trace is host light, so the median over the
@@ -45,6 +45,12 @@ def trace_profile(cut: Cutout, pos, reach: int = 160, frac: float = 0.05, min_ha
     nearby galaxy is not mistaken for sky: the sky is a low percentile of that wide profile, and the
     profile ends where it falls below `frac` of its peak on each side (between min_half and max_half).
     Zero beyond that, so the host flux is the flux inside that aperture. Use `host_window` for the fit.
+
+    A neighbour's trace beside the host: going outward, where the profile climbs back above `rise` x its lowest
+    value so far (and by more than `frac` of the peak) the host ends at that minimum; past the host's edge, light
+    above 2 x `frac` of the peak is a neighbour. The third element, (left, right) in px, is where it starts,
+    which `host_window` keeps the fit window inside (2025ixn: a galaxy 16" away inside a +-160 px window
+    dominated the "host" counts, at its own rows and wavelengths).
     """
     lo, hi = sorted((pos.y_blue, pos.y_red))
     rows = np.arange(max(int(np.ceil(lo)), 0), min(int(np.floor(hi)), cut.sci.shape[0] - 1) + 1)
@@ -71,28 +77,54 @@ def trace_profile(cut: Cutout, pos, reach: int = 160, frac: float = 0.05, min_ha
     peak = prof[core].max()
     if not peak > 0:
         raise ValueError("no source light along the trace")
-    below = prof < frac * peak
-    right = np.argmax(below & (dx > 0)) if (below & (dx > 0)).any() else len(dx) - 1
-    left = len(dx) - 1 - np.argmax((below & (dx < 0))[::-1]) if (below & (dx < 0)).any() else 0
-    half = int(np.clip(max(dx[right], -dx[left]), min_half, max_half))
+    i0 = int(np.flatnonzero(core)[np.argmax(prof[core])])
+    ends, limits = [], []
+    for step in (-1, 1):
+        i, imin, end, limit = i0, i0, None, None
+        while 0 <= i + step < len(dx):
+            i += step
+            if prof[i] < prof[imin]:
+                imin = i
+            if prof[i] < frac * peak:
+                end = i
+                # past the host's edge: the first light above frac of the peak further out is a neighbour
+                j = i + step
+                while 0 <= j < len(dx) and limit is None:
+                    if prof[j] > 2 * frac * peak:
+                        limit = j
+                    j += step
+                break
+            if prof[i] > rise * max(prof[imin], 0) + frac * peak:  # climbing again: a neighbour
+                end, limit = imin, i
+                break
+        ends.append(abs(dx[end if end is not None else (0 if step < 0 else len(dx) - 1)]))
+        limits.append(None if limit is None else int(abs(dx[limit])))
+    half = int(np.clip(max(ends), min_half, max_half))
     prof = np.where(np.abs(dx) <= half, np.clip(prof, 0, None), 0.0)
-    return dx, prof / prof.max()
+    lim = (-(limits[0] if limits[0] is not None else reach), limits[1] if limits[1] is not None else reach)
+    return dx, prof / prof.max(), lim
 
 
-def host_window(profile: tuple[np.ndarray, np.ndarray], wings: int = 40) -> tuple[int, int]:
+def host_window(profile, wings: int = 40, margin: int = 3) -> tuple[int, int]:
     """A fit window covering the whole host profile plus `wings` px of sky either side, so the background
-    is set by sky and not by the galaxy itself."""
-    dx, p = profile
+    is set by sky and not by the galaxy itself; kept `margin` px short of a neighbour that `trace_profile`
+    found (its third element), and never narrower than the host itself."""
+    dx, p = profile[0], profile[1]
     half = int(np.max(np.abs(dx[p > 0]))) if (p > 0).any() else 15
-    return -(half + wings), half + wings
+    lo, hi = -(half + wings), half + wings
+    if len(profile) > 2:
+        lo = min(max(lo, profile[2][0] + margin), -half)
+        hi = max(min(hi, profile[2][1] - margin), half)
+    return lo, hi
 
 
 def host_center(image: np.ndarray, image_wcs, ra: float, dec: float, radius_arcsec: float = 6.0,
-                pixscale: float = 0.11, stars: pd.DataFrame | None = None):
+                pixscale: float = 0.11, stars: pd.DataFrame | None = None, edge_px: float = 3.0):
     """The host's nucleus near (ra, dec) on a direct image: (ra, dec, offset in arcsec, size sigma in px), or None.
 
     The brightest point of the smoothed, sky-subtracted image within `radius_arcsec`, skipping Gaia
     stars (`stars` with ra, dec) within 1.5". The size is the light-weighted RMS radius within 3x that radius.
+    None when that point is within `edge_px` of the circle's edge (no peak inside it).
     """
     from scipy.ndimage import gaussian_filter
 
@@ -110,6 +142,11 @@ def host_center(image: np.ndarray, image_wcs, ra: float, dec: float, radius_arcs
         return None
     k = np.argmax(np.where(allow, sm, -np.inf))
     yc, xc = np.unravel_index(k, sm.shape)
+    if rr[yc, xc] > radius_arcsec / pixscale - edge_px:
+        # brightest where the search circle ends: the light keeps rising outward, so the nucleus (or a brighter
+        # neighbour) lies beyond the radius; re-centring there put 14 extractions on a random point of a disk or
+        # beside another galaxy (2021lvk, 2025ixn at 5.97")
+        return None
     rc = np.hypot(xx - xc, yy - yc)
     m = (rc <= 3 * radius_arcsec / pixscale) & (img > 0)
     size = float(np.sqrt(np.sum(img[m] * rc[m] ** 2) / np.sum(img[m]))) if m.any() else np.nan
